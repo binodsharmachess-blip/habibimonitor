@@ -38,11 +38,11 @@ REALNAME = env("BOT_REALNAME", "habibi")
 NICKSERV_PASSWORD = env("NICKSERV_PASSWORD")
 DEFAULT_CHANNELS = [
     c.strip()
-    for c in env("DEFAULT_CHANNELS", "#chatindian,#chatwithworld,#global,#games").split(",")
+    for c in env("DEFAULT_CHANNELS", "#chatindian,#chatwithworld,#global,#netcafe,#games").split(",")
     if c.strip()
 ]
 COMMAND_CHANNEL = env("COMMAND_CHANNEL", "#chatwithworld").lower()
-ADMIN_DISPLAY = [a.strip() for a in env("SUPER_ADMINS", "Antonio,juggu,Starboy,sasha").split(",") if a.strip()]
+ADMIN_DISPLAY = [a.strip() for a in env("SUPER_ADMINS", "Antonio,juggu,Starboy,sasha,AntonioX").split(",") if a.strip()]
 ADMIN_SET = {a.lower() for a in ADMIN_DISPLAY}
 
 WHOIS_DELAY = float(env("WHOIS_DELAY", "1.5"))   # seconds between whois requests
