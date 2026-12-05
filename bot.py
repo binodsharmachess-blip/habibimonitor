@@ -7,9 +7,9 @@ Environment variables (all optional except NICKSERV_PASSWORD):
     IRC_PORT            default 6697 (SSL)
     IRC_VERIFY_SSL      set to 1 to verify the server certificate (default: off)
     BOT_NICK / BOT_REALNAME   default habibi
-    DEFAULT_CHANNELS    default #chatindian,#chatwithworld,#global,#games
+    DEFAULT_CHANNELS    default #chatindian,#chatwithworld,#global,#games,#netcafe
     COMMAND_CHANNEL     only channel where commands work, default #chatwithworld
-    SUPER_ADMINS        default Antonio,juggu,Starboy,sasha
+    SUPER_ADMINS        default Antonio,juggu,Starboy,sasha,AntonioX
     TZ_OFFSET_MIN / TZ_LABEL   time shown in results, default 345 / Nepal Time
 """
 import collections
