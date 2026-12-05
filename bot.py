@@ -7,9 +7,9 @@ Environment variables (all optional except NICKSERV_PASSWORD):
     IRC_PORT            default 6697 (SSL)
     IRC_VERIFY_SSL      set to 1 to verify the server certificate (default: off)
     BOT_NICK / BOT_REALNAME   default habibi
-    DEFAULT_CHANNELS    default #chatindian,#chatwithworld,#global,#games,#netcafe
+    DEFAULT_CHANNELS    default #chatindian,#chatwithworld,#global
     COMMAND_CHANNEL     only channel where commands work, default #chatwithworld
-    SUPER_ADMINS        default Antonio,juggu,Starboy,sasha,AntonioX
+    SUPER_ADMINS        default Antonio,juggu,Starboy,sasha
     TZ_OFFSET_MIN / TZ_LABEL   time shown in results, default 345 / Nepal Time
 """
 import collections
@@ -38,11 +38,11 @@ REALNAME = env("BOT_REALNAME", "habibi")
 NICKSERV_PASSWORD = env("NICKSERV_PASSWORD")
 DEFAULT_CHANNELS = [
     c.strip()
-    for c in env("DEFAULT_CHANNELS", "#chatindian,#chatwithworld,#global,#netcafe,#games").split(",")
+    for c in env("DEFAULT_CHANNELS", "#chatindian,#chatwithworld,#global,#netcafe").split(",")
     if c.strip()
 ]
 COMMAND_CHANNEL = env("COMMAND_CHANNEL", "#chatwithworld").lower()
-ADMIN_DISPLAY = [a.strip() for a in env("SUPER_ADMINS", "Antonio,juggu,Starboy,sasha,AntonioX").split(",") if a.strip()]
+ADMIN_DISPLAY = [a.strip() for a in env("SUPER_ADMINS", "Antonio,juggu,Starboy,sasha").split(",") if a.strip()]
 ADMIN_SET = {a.lower() for a in ADMIN_DISPLAY}
 
 WHOIS_DELAY = float(env("WHOIS_DELAY", "1.5"))   # seconds between whois requests
@@ -56,6 +56,7 @@ TZ_LABEL = env("TZ_LABEL", "Nepal Time")
 FORMAT_RE = re.compile(r"\x03\d{1,2}(?:,\d{1,2})?|[\x02\x0f\x16\x1d\x1e\x1f\x11\x03]")
 NICK_RE = re.compile(r"^[A-Za-z0-9_\-\[\]\\`^{|}]{1,32}$")
 CHAN_RE = re.compile(r"^#[^\s,\x07]{1,60}$")
+SERVICE_NICKS = {"nickserv", "chanserv", "operserv", "memoserv", "botserv", "hostserv", "global", "helpserv", "statserv"}
 NICKSERV_OK_RE = re.compile(
     r"(you are now (identified|logged in)|password accepted|identified for|you are already identified|recognized)",
     re.I,
@@ -136,6 +137,7 @@ class HabibiBot:
         self.nick_key = store.load_nick_keys()
         self.last_touch = {}
         self.pending = {}                     # whois replies being assembled
+        self.passmsg_pending = {}
         self.nick = NICK
         self._reset_session()
 
@@ -390,6 +392,9 @@ class HabibiBot:
                 self._save_whois(rec)
         elif cmd in ("401", "402") and len(p) >= 2:
             self.pending.pop(p[1].lower(), None)
+            self._passmsg_failed(p)
+        elif cmd in ("403", "404", "442", "486", "489", "492"):
+            self._passmsg_failed(p)
         elif cmd.isdigit() and len(p) >= 3 and p[1].lower() in self.pending:
             # any other whois-style numeric (344, 320, 378 ...): look for the country line
             rec = self.pending[p[1].lower()]
@@ -455,10 +460,10 @@ class HabibiBot:
     def _on_privmsg(self, nick, target, text):
         self._touch(nick)
         text = text.strip()
-        if not text.startswith("!"):
+        if text[:1] not in ("!", "."):
             return
         parts = text.split(None, 1)
-        cmd = parts[0].lower()
+        cmd = "!" + parts[0][1:].lower()      # ".search" and "!search" are the same
         arg = parts[1].strip() if len(parts) > 1 else ""
 
         low = nick.lower()
@@ -490,6 +495,43 @@ class HabibiBot:
             self._cmd_tjoin(reply_to, arg)
         elif cmd == "!tpart":
             self._cmd_tpart(reply_to, arg)
+        elif cmd == "!passmsg":
+            self._cmd_passmsg(nick, arg)
+
+    def _cmd_passmsg(self, admin_nick, arg):
+        """!passmsg #chan message  /  !passmsg username message  (super admins only).
+        The bot sends the message exactly like /msg would. Confirmation and errors
+        come back to the admin by private message."""
+        parts = arg.split(None, 1)
+        if len(parts) < 2:
+            self._tell(admin_nick, "Usage: !passmsg #channel message  |  !passmsg username message")
+            return
+        target, msg = parts
+        if target[:1] == "#":
+            if not CHAN_RE.match(target):
+                self._tell(admin_nick, "Invalid channel name")
+                return
+        else:
+            if not NICK_RE.match(target):
+                self._tell(admin_nick, "Invalid username")
+                return
+            if target.lower() in SERVICE_NICKS:
+                self._tell(admin_nick, "I won't message services")
+                return
+        self.passmsg_pending[target.lower()] = (admin_nick, time.time())
+        self.say(target, msg)
+        self._tell(admin_nick, f"Message passed to {target}")
+
+    def _tell(self, nick, text):
+        self.say(nick, "[HABIBI] " + text)
+
+    def _passmsg_failed(self, p):
+        """Server rejected a message (no such nick, cannot send to channel, ...)."""
+        if len(p) < 3:
+            return
+        entry = self.passmsg_pending.pop(p[1].lower(), None)
+        if entry and time.time() - entry[1] < 20:
+            self._tell(entry[0], f"Couldn't send to {p[1]}: {clean(p[-1])}")
 
     def _cmd_search(self, reply_to, arg):
         if not arg:
