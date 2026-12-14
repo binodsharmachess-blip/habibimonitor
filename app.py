@@ -1,9 +1,10 @@
 """
 app.py - entry point.
 
-Starts the IRC bot in a background thread and serves a tiny HTTP health page so
-Render sees an open port and UptimeRobot has something to ping (keeps the
-free web service awake).
+The HTTP health server starts FIRST (so Render sees an open port and UptimeRobot
+gets a 200 straight away), then the database and the IRC bot start in a background
+thread. Slow work at startup (e.g. restoring data from Turso) can no longer make the
+site look "down".
 
 Render settings:
     Build command:  pip install -r requirements.txt
@@ -13,23 +14,29 @@ import json
 import logging
 import os
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-from bot import HabibiBot
-from storage import Storage
 
 logging.basicConfig(
     level=os.environ.get("LOG_LEVEL", "INFO"),
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
+log = logging.getLogger("habibi")
 
-store = Storage()
-bot = HabibiBot(store)
+state = {"bot": None, "error": None}
 
 
 class Health(BaseHTTPRequestHandler):
     def _respond(self, head_only=False):
-        body = json.dumps(bot.health(), ensure_ascii=False).encode("utf-8")
+        bot = state["bot"]
+        if bot is None:
+            info = {"status": "starting", "error": state["error"]}
+        else:
+            try:
+                info = {"status": "ok", **bot.health()}
+            except Exception as e:  # never let the health page fail
+                info = {"status": "ok", "note": str(e)}
+        body = json.dumps(info, ensure_ascii=False).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -47,11 +54,30 @@ class Health(BaseHTTPRequestHandler):
         pass
 
 
+def boot():
+    from bot import HabibiBot
+    from storage import Storage
+
+    while True:
+        try:
+            store = Storage()
+            bot = HabibiBot(store)
+            state["bot"] = bot
+            state["error"] = None
+            bot.run_forever()
+        except Exception as e:  # keep the service alive and try again
+            state["bot"] = None
+            state["error"] = f"{type(e).__name__}: {e}"
+            log.exception("Bot crashed during startup, retrying in 30s")
+            time.sleep(30)
+
+
 def main():
-    threading.Thread(target=bot.run_forever, daemon=True, name="irc-bot").start()
     port = int(os.environ.get("PORT", "10000"))
-    logging.getLogger("habibi").info("Health server on port %s", port)
-    ThreadingHTTPServer(("0.0.0.0", port), Health).serve_forever()
+    server = ThreadingHTTPServer(("0.0.0.0", port), Health)
+    threading.Thread(target=server.serve_forever, daemon=True, name="health").start()
+    log.info("Health server on port %s", port)
+    boot()  # runs forever on the main thread
 
 
 if __name__ == "__main__":
