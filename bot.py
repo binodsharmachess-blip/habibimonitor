@@ -135,6 +135,7 @@ class HabibiBot:
         self.last_whois = {}
 
         self.nick_key = store.load_nick_keys()
+        self.key_seen = store.load_key_seen()   # key -> last_seen, so NAMES never hits the DB per user
         self.last_touch = {}
         self.pending = {}                     # whois replies being assembled
         self.passmsg_pending = {}
@@ -162,6 +163,8 @@ class HabibiBot:
             self.whois_queued.clear()
             self.last_whois.clear()
         self.pending.clear()
+        self.whois_inflight = 0.0   # time the unanswered WHOIS was sent (0 = none)
+        self.next_whois = 0.0
         self.nick = NICK
 
     # ---------------------------------------------------------------- sending
@@ -192,29 +195,49 @@ class HabibiBot:
             self.last_whois[low] = now
 
     def _sender(self, stop):
-        """Single writer thread. Reply lines have priority and go out 700 ms apart;
-        whois requests go out 1.5 s apart."""
-        next_whois = 0.0
+        """Single writer thread. Reply lines have priority (700 ms apart).
+        WHOIS requests go out ONE AT A TIME: the next one is only sent after the server
+        finished the previous one (318) plus WHOIS_DELAY. This keeps the server's input
+        queue from filling up, which is what causes 'Excess Flood' disconnects."""
         while not stop.is_set():
             line, delay = None, 0.0
             with self.qlock:
                 now = time.time()
                 if self.out_q:
                     line, delay = self.out_q.popleft(), LINE_DELAY
-                elif self.whois_q and now >= next_whois:
+                elif (
+                    self.whois_q
+                    and now >= self.next_whois
+                    and (not self.whois_inflight or now - self.whois_inflight > 15)
+                ):
                     nick = self.whois_q.popleft()
                     self.whois_queued.discard(nick.lower())
                     line = f"WHOIS {nick}"
-                    next_whois = now + WHOIS_DELAY
+                    self.whois_inflight = now
+                    self.next_whois = now + WHOIS_DELAY
             if line is None:
                 stop.wait(0.05)
                 continue
             try:
                 self.send_raw(line)
             except OSError:
+                self._drop_connection()   # force a clean reconnect instead of dying silently
                 return
             if delay:
                 stop.wait(delay)
+
+    def _whois_done(self):
+        with self.qlock:
+            self.whois_inflight = 0.0
+            self.next_whois = time.time() + WHOIS_DELAY
+
+    def _drop_connection(self):
+        sock = self.sock
+        if sock:
+            try:
+                sock.close()
+            except Exception:
+                pass
 
     # ------------------------------------------------------------- connection
     def _connect(self):
@@ -282,7 +305,10 @@ class HabibiBot:
             try:
                 self._session()
             except Exception as e:
-                log.warning("Disconnected: %s", e)
+                log.warning(
+                    "Disconnected after %ds (whois queue %d): %s: %s",
+                    time.time() - started, len(self.whois_q), type(e).__name__, e,
+                )
             if time.time() - started > 60:
                 backoff = 5
             log.info("Reconnecting in %ss", backoff)
@@ -387,10 +413,12 @@ class HabibiBot:
             if rec is not None and p[3].isdigit():
                 rec["connected"] = fmt_time(int(p[3]))
         elif cmd == "318" and len(p) >= 2:
+            self._whois_done()
             rec = self.pending.pop(p[1].lower(), None)
             if rec:
                 self._save_whois(rec)
         elif cmd in ("401", "402") and len(p) >= 2:
+            self._whois_done()
             self.pending.pop(p[1].lower(), None)
             self._passmsg_failed(p)
         elif cmd in ("403", "404", "442", "486", "489", "492"):
@@ -422,6 +450,7 @@ class HabibiBot:
         }
         self.store.upsert_user(rec)
         self.nick_key[r["nick"].lower()] = key
+        self.key_seen[key] = rec["last_seen"]
         log.debug("Stored %s", rec["display"])
 
     def _on_join(self, nick, chan):
@@ -433,17 +462,20 @@ class HabibiBot:
 
     def _on_names(self, names):
         now = time.time()
+        recent = []
         for n in names.split():
             n = n.lstrip("@+%&~!?")
             if not n or n.lower() == self.nick.lower():
                 continue
             key = self.nick_key.get(n.lower())
-            if key:
-                seen = self.store.last_seen(key)
-                if seen and now - seen < NAMES_SKIP_SECONDS:
-                    self._touch(n, force=True)
-                    continue
+            if key and now - self.key_seen.get(key, 0) < NAMES_SKIP_SECONDS:
+                recent.append(key)
+                continue
             self.request_whois(n)
+        if recent:                      # one DB transaction instead of one per user
+            for k in recent:
+                self.key_seen[k] = now
+            self.store.touch_many(recent, now)
 
     def _touch(self, nick, force=False):
         low = nick.lower()
@@ -454,6 +486,7 @@ class HabibiBot:
         if not force and now - self.last_touch.get(low, 0) < 60:
             return
         self.last_touch[low] = now
+        self.key_seen[key] = now
         self.store.touch(key, now)
 
     # --------------------------------------------------------------- commands
