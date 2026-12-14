@@ -136,6 +136,7 @@ class Storage:
         self.turso = Turso(url, token) if url and token else None
         self.remote_ready = False
         self.needs_resync = False
+        self._count = 0
         self.q = queue.Queue(maxsize=100000)
 
         if self.turso:
@@ -168,13 +169,23 @@ class Storage:
             n_chan = self.db.execute("SELECT COUNT(*) FROM channels").fetchone()[0]
         cutoff = int(time.time()) - RETENTION_SECONDS
         if n_users == 0:
-            rows = self.turso.query(
-                f"SELECT {USER_COLS} FROM users WHERE last_seen>=?", (cutoff,)
-            )
-            with self.lock:
-                self.db.executemany(USER_UPSERT, rows)
-                self.db.commit()
-            log.info("Restored %d users from Turso", len(rows))
+            total, last_key = 0, ""
+            while True:  # small pages keep memory low on Render's 512 MB instances
+                rows = self.turso.query(
+                    f"SELECT {USER_COLS} FROM users WHERE last_seen>=? AND key>? "
+                    "ORDER BY key LIMIT 2000",
+                    (cutoff, last_key),
+                )
+                if not rows:
+                    break
+                with self.lock:
+                    self.db.executemany(USER_UPSERT, rows)
+                    self.db.commit()
+                total += len(rows)
+                last_key = rows[-1][0]
+                if len(rows) < 2000:
+                    break
+            log.info("Restored %d users from Turso", total)
         if n_search == 0:
             rows = self.turso.query("SELECT nick FROM searchers")
             with self.lock:
@@ -283,6 +294,24 @@ class Storage:
             self.db.commit()
         self._enqueue("UPDATE users SET last_seen=? WHERE key=?", (int(ts), key))
 
+    def touch_many(self, keys, ts):
+        ts = int(ts)
+        keys = list(keys)
+        with self.lock:
+            self.db.executemany(
+                "UPDATE users SET last_seen=? WHERE key=?", [(ts, k) for k in keys]
+            )
+            self.db.commit()
+        for i in range(0, len(keys), 200):
+            chunk = keys[i:i + 200]
+            marks = ",".join("?" * len(chunk))
+            self._enqueue(f"UPDATE users SET last_seen=? WHERE key IN ({marks})", (ts, *chunk))
+
+    def load_key_seen(self):
+        with self.lock:
+            rows = self.db.execute("SELECT key, last_seen FROM users").fetchall()
+        return {k: v for k, v in rows}
+
     def last_seen(self, key):
         with self.lock:
             row = self.db.execute(
@@ -299,8 +328,12 @@ class Storage:
         return {n: k for n, k in rows}
 
     def count_users(self):
-        with self.lock:
-            return self.db.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        if self.lock.acquire(timeout=2):
+            try:
+                self._count = self.db.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+            finally:
+                self.lock.release()
+        return self._count
 
     @staticmethod
     def _like(pattern):
